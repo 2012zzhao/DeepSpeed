@@ -439,6 +439,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self._release_ipg_buffers()
         self.previous_reduced_grads = None
         self.ipg_bucket_has_moe_params = False
+        # Track CUDA streams that produced data in the current IPG bucket.
+        # Needed to avoid read-before-write race when overlap_comm=True
+        # and torch.compile schedule backward hooks on multiple streams.
+        self.ipg_bucket_producer_streams = []
 
         # simplified param id
         self.param_id = {}
@@ -963,6 +967,11 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
         self.grads_in_ipg_bucket.append(grad_reduc)
         self.params_in_ipg_bucket.append((i, param, param_id))
+        # Record the CUDA stream that produced this gradient data.
+        # When overlap_comm=True, torch.compile may schedule backward hooks
+        # on different streams. We must wait for all producer streams before
+        # reading the IPG buffer in average_tensor().
+        self.ipg_bucket_producer_streams.append(get_accelerator().current_stream())
 
         #make sure the average tensor function knows how to average the gradients
         if is_moe_param(param):
@@ -1047,8 +1056,13 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         if self.overlap_comm:
             stream = self.reduction_stream
             if not get_accelerator().resolves_data_dependency():
-                stream.wait_stream(get_accelerator().current_stream())
-                get_accelerator().current_stream().wait_stream(stream)
+                # Wait for ALL streams that produced data in the IPG bucket
+                # before reading from it. Without this, a read-before-write
+                # race occurs when gradient copy_() operations on different
+                # CUDA streams have not completed, producing NaN gradients.
+                # This fixes the overlap_comm+torch.compile=NaN bug (#8061).
+                for producer_stream in self.ipg_bucket_producer_streams:
+                    stream.wait_stream(producer_stream)
         else:
             stream = get_accelerator().current_stream()
 
@@ -1412,6 +1426,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         self.params_in_ipg_bucket = []
         self.ipg_bucket_has_moe_params = False
         self.elements_in_ipg_bucket = 0
+        self.ipg_bucket_producer_streams = []
         #####################################################################
 
     def reduce_ready_partitions_and_remove_grads(self, param, i):
